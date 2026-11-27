@@ -98,7 +98,7 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request.url
+                val url = request?.url ?: return false
                 return url.scheme != "https" && url.scheme != "http"
             }
             override fun onPageFinished(view: WebView?, url: String?) {
