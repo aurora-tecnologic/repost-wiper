@@ -93,17 +93,41 @@ class MainActivity : AppCompatActivity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
         }
+        webView.settings.apply {
+            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url ?: return false
-                return url.scheme != "https" && url.scheme != "http"
+                val fullUrl = url.toString()
+                val host = url.host?.lowercase() ?: ""
+                if (url.scheme != "https" && url.scheme != "http") {
+                    return true
+                }
+                if (host.contains("play.google.com") || host.contains("market.android.com") || host.contains("onelink.me") || host.contains("app.link") || fullUrl.contains("tiktok.com/download")) {
+                    return true
+                }
+                if (host == "m.tiktok.com") {
+                    view?.loadUrl(fullUrl.replace("https://m.tiktok.com", "https://www.tiktok.com"))
+                    return true
+                }
+                return false
             }
             override fun onPageFinished(view: WebView?, url: String?) {
                 val isTikTok = url?.contains("tiktok.com") == true
                 if (isTikTok) {
+                    view?.evaluateJavascript(
+                        "(function(){var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}m.content='width=1280';})();",
+                        null
+                    )
                     loggedIn = true
                     txtConnection.text = "● TikTok abierto"
                     txtConnection.setTextColor(Color.rgb(30, 135, 91))
