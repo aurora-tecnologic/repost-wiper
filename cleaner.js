@@ -1,161 +1,274 @@
-/* RepostWiper engine v2
- * Ejecutar únicamente en la pestaña de compartidos de la cuenta propia.
- * TikTok cambia con frecuencia sus selectores: si no se identifica con certeza
- * la acción de quitar compartido, el motor no pulsa controles alternativos.
- */
 (function () {
-  if (window.__rwRunning) return;
-  window.__rwRunning = true;
+    if (window.__rwRunning) return;
+    window.__rwRunning = true;
 
-  let removed = 0;
-  const seen = new Set();
-  const BATCH_SIZE = 20;
+    const mode = window.__rwMode || "clean";
+    const maxQuota = typeof window.__rwMaxQuota === "number" ? window.__rwMaxQuota : 250;
 
-  const status = (m) => window.AndroidBridge?.onStatus?.(m);
-  const progress = () => window.AndroidBridge?.onProgress?.(removed);
-  const finished = () => {
-    window.__rwRunning = false;
-    window.AndroidBridge?.onFinished?.(removed);
-  };
-  window.stopCleaner = () => {
-    window.__rwRunning = false;
-    status("Detenido por el usuario");
-  };
+    let eliminados = 0;
+    const LIMITE_LOTE = 25;
+    const procesados = new Set();
 
-  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-  const jitter = (a, b) => sleep(a + Math.floor(Math.random() * (b - a + 1)));
+    const bridge = () => window.AndroidBridge || null;
+    const sendStatus = (msg) => { if (bridge()) bridge().onStatus(msg); };
+    const sendProgress = (count) => { if (bridge()) bridge().onProgress(count); };
+    const sendDetected = (total) => { if (bridge() && bridge().onDetected) bridge().onDetected(total); };
+    const sendScanFinished = (total) => {
+        window.__rwRunning = false;
+        if (bridge() && bridge().onScanFinished) bridge().onScanFinished(total);
+    };
+    const sendQuotaReached = (total) => {
+        window.__rwRunning = false;
+        if (bridge() && bridge().onQuotaReached) bridge().onQuotaReached(total);
+        else if (bridge()) bridge().onFinished(total);
+    };
+    const sendFinished = (total) => {
+        window.__rwRunning = false;
+        if (bridge()) bridge().onFinished(total);
+    };
 
-  function visible(el) {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
-  }
+    window.stopCleaner = () => {
+        window.__rwRunning = false;
+        sendStatus("Detenido");
+    };
 
-  function findAction(labels) {
-    const nodes = [...document.querySelectorAll('button,[role="button"],[role="menuitem"],[data-e2e]')];
-    return nodes.find(el => visible(el) &&
-      labels.some(label => ((el.innerText || el.getAttribute("aria-label") || "").trim().toLowerCase() === label)));
-  }
+    const esperar = (min, max) => {
+        const ms = Math.floor(Math.random() * (max - min + 1)) + min;
+        return new Promise((r) => setTimeout(r, ms));
+    };
 
-  function getVideoLinks() {
-    const selectors = [
-      '[data-e2e="user-repost-item"] a[href*="/video/"]',
-      'a[href*="/video/"]'
-    ];
-    const found = [];
-    for (const selector of selectors) {
-      for (const a of document.querySelectorAll(selector)) {
-        if (a.href && !found.some(x => x.href === a.href)) found.push(a);
-      }
-      if (found.length) break;
-    }
-    return found;
-  }
+    const buscarPorTexto = (selector, textos) => {
+        const els = Array.from(document.querySelectorAll(selector));
+        return els.find((el) => {
+            if (!el.innerText) return false;
+            const txt = el.innerText.trim().toLowerCase();
+            return textos.some((t) => txt === t.toLowerCase() || txt.includes(t.toLowerCase()));
+        });
+    };
 
-  async function loadOlderItems() {
-    let stable = 0, previous = 0;
-    while (window.__rwRunning && stable < 4) {
-      const n = getVideoLinks().length;
-      status("Cargando compartidos… " + n + " visibles");
-      window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
-      await jitter(1500, 2200);
-      const now = getVideoLinks().length;
-      stable = now > previous ? 0 : stable + 1;
-      previous = now;
-    }
-  }
-
-  async function run() {
-    const current = location.href;
-    if (!current.includes("tiktok.com")) {
-      status("Abre TikTok antes de iniciar.");
-      finished();
-      return;
-    }
-
-    status("Buscando la sección de compartidos…");
-    const repostTab = [...document.querySelectorAll('a,button,[role="tab"],span,div')]
-      .find(el => visible(el) && /^(reposts|compartidos)$/i.test((el.innerText || "").trim()));
-    if (repostTab) {
-      repostTab.click();
-      await jitter(1800, 2600);
-    }
-
-    if (!/repost|share|compartid/i.test(location.href) &&
-        !document.querySelector('[data-e2e="user-repost-item"]')) {
-      status("No se detectó la sección Compartidos. Ábrela manualmente y vuelve a iniciar.");
-      finished();
-      return;
-    }
-
-    await loadOlderItems();
-    if (!window.__rwRunning) return;
-
-    while (window.__rwRunning) {
-      const links = getVideoLinks().filter(a => !seen.has(a.href));
-      if (!links.length) {
-        status("No se encontraron más compartidos cargados.");
-        finished();
-        return;
-      }
-
-      // En la cuadrícula habitual de TikTok los elementos se presentan recientes primero.
-      // Se recorre el último elemento visible; el orden exacto depende de la interfaz.
-      const candidate = links[links.length - 1];
-      seen.add(candidate.href);
-      status("Revisando un compartido…");
-      candidate.scrollIntoView({ behavior: "smooth", block: "center" });
-      await jitter(500, 850);
-      candidate.click();
-      await jitter(1600, 2300);
-      if (!window.__rwRunning) break;
-
-      let remove = findAction([
-        "eliminar publicación compartida", "quitar compartido", "remove repost", "remove repost from profile"
-      ]);
-      if (!remove) {
-        const share = document.querySelector('[data-e2e="browse-share"],[data-e2e="share-btn"]');
-        if (share && visible(share)) {
-          share.click();
-          await jitter(700, 1100);
-          remove = findAction([
-            "eliminar publicación compartida", "quitar compartido", "remove repost", "remove repost from profile"
-          ]);
+    const cerrarVideoSiAbierto = async () => {
+        const btnCerrar = document.querySelector('[data-e2e="browse-close"]');
+        if (btnCerrar) {
+            btnCerrar.click();
+            await esperar(1200, 1800);
         }
-      }
+    };
 
-      if (remove && window.__rwRunning) {
-        remove.click();
-        await jitter(900, 1400);
-        // Si aparece una confirmación explícita, se acepta únicamente la opción de quitar repost.
-        const confirm = findAction(["quitar", "remove", "eliminar"]);
-        if (confirm) {
-          confirm.click();
-          await jitter(900, 1400);
+    const obtenerVideos = () => {
+        let links = Array.from(document.querySelectorAll('[data-e2e="user-repost-item"] a'));
+        if (links.length === 0) {
+            links = Array.from(document.querySelectorAll('div[class*="DivItemContainer"] a'));
         }
-        removed++;
-        progress();
-        status("Compartido retirado #" + removed);
-      } else {
-        status("No se identificó con seguridad el botón para quitar. Se omite este elemento.");
-      }
+        const vistos = new Set();
+        return links.filter((a) => {
+            if (!a.href || !a.href.includes("/video/")) return false;
+            if (vistos.has(a.href)) return false;
+            vistos.add(a.href);
+            return true;
+        });
+    };
 
-      const close = document.querySelector('[data-e2e="browse-close"]');
-      if (close && visible(close)) close.click();
-      else history.back();
-      await jitter(1300, 2100);
+    async function irACompartidos() {
+        await cerrarVideoSiAbierto();
 
-      if (removed > 0 && removed % BATCH_SIZE === 0 && window.__rwRunning) {
-        status("Pausa de seguridad de 12 segundos…");
-        await sleep(12000);
-      }
+        let tabReposts =
+            document.querySelector('[data-e2e="repost-tab"]') ||
+            buscarPorTexto("p, span, div, button", ["Compartidos", "Reposts"]);
+
+        // Si no está en el perfil, intenta navegar automáticamente al perfil
+        if (!tabReposts) {
+            sendStatus("Navegando automáticamente a tu perfil...");
+            const btnPerfil =
+                document.querySelector('[data-e2e="nav-profile"]') ||
+                document.querySelector('a[data-e2e="nav-profile"]') ||
+                buscarPorTexto("a, button, span", ["Perfil", "Profile"]);
+
+            if (btnPerfil) {
+                btnPerfil.click();
+                await esperar(2600, 3600);
+            }
+        }
+
+        if (!window.__rwRunning) return false;
+
+        tabReposts =
+            document.querySelector('[data-e2e="repost-tab"]') ||
+            buscarPorTexto("p, span, div, button", ["Compartidos", "Reposts"]);
+
+        if (tabReposts) {
+            sendStatus("Abriendo pestaña Compartidos...");
+            tabReposts.click();
+            await esperar(2200, 3200);
+            return true;
+        }
+
+        return obtenerVideos().length > 0;
     }
-    status("Proceso detenido.");
-  }
 
-  run().catch(err => {
-    status("El motor se detuvo por un error: " + (err?.message || "desconocido"));
-    window.__rwRunning = false;
-  });
+    async function bajarHastaElMasViejo() {
+        let cantidadAnterior = 0;
+        let intentosSinNuevos = 0;
+
+        while (window.__rwRunning && intentosSinNuevos < 3) {
+            const actual = obtenerVideos().length;
+            sendDetected(actual);
+            sendStatus(
+                mode === "scan"
+                    ? "Contando compartidos (" + actual + " encontrados)..."
+                    : "Bajando al más viejo (" + actual + " cargados)..."
+            );
+
+            const scrollHeight = Math.max(
+                document.body ? document.body.scrollHeight : 0,
+                document.documentElement ? document.documentElement.scrollHeight : 0
+            );
+            window.scrollTo(0, scrollHeight);
+            await esperar(1800, 2600);
+
+            const nuevaCantidad = obtenerVideos().length;
+            if (nuevaCantidad > cantidadAnterior) {
+                cantidadAnterior = nuevaCantidad;
+                intentosSinNuevos = 0;
+            } else {
+                intentosSinNuevos++;
+            }
+        }
+
+        const totalFinal = obtenerVideos().length;
+        sendDetected(totalFinal);
+        return totalFinal;
+    }
+
+    function buscarBotonQuitarCompartido() {
+        // 1. Por texto directo en español o inglés
+        const porTexto = buscarPorTexto("button, span, div, p", [
+            "Eliminar publicación compartida",
+            "Quitar compartido",
+            "Remove repost",
+            "Undo repost"
+        ]);
+        if (porTexto) return porTexto;
+
+        // 2. Por atributos conocidos de TikTok Web escritorio
+        const porSelector =
+            document.querySelector('[data-e2e="browse-repost"]') ||
+            document.querySelector('[data-e2e="repost-btn"]') ||
+            document.querySelector('button[aria-label*="repost" i]') ||
+            document.querySelector('button[aria-label*="compartid" i]');
+        if (porSelector) return porSelector;
+
+        // 3. Botón circular amarillo de compartido en el panel derecho de escritorio
+        const textoCompartido = buscarPorTexto("span, p, div", ["Lo compartiste", "You reposted"]);
+        if (textoCompartido) {
+            const candidatos = Array.from(document.querySelectorAll("button, a, div[role='button']"));
+            const btnAmarillo = candidatos.find((el) => {
+                const html = (el.innerHTML || "").toLowerCase();
+                return (
+                    html.includes("face15") ||
+                    html.includes("f9c846") ||
+                    html.includes("ffce00") ||
+                    html.includes("f5c518")
+                );
+            });
+            if (btnAmarillo) return btnAmarillo;
+        }
+
+        return null;
+    }
+
+    async function ejecutar() {
+        const listo = await irACompartidos();
+        if (!window.__rwRunning) return;
+
+        if (!listo) {
+            sendStatus("No se vio la pestaña Compartidos. Abre tu perfil en la pestaña TikTok.");
+            if (mode === "scan") sendScanFinished(0);
+            else sendFinished(0);
+            return;
+        }
+
+        const totalDetectados = await bajarHastaElMasViejo();
+        if (!window.__rwRunning) return;
+
+        if (mode === "scan") {
+            sendScanFinished(totalDetectados);
+            return;
+        }
+
+        if (totalDetectados === 0) {
+            sendFinished(0);
+            return;
+        }
+
+        while (window.__rwRunning) {
+            if (eliminados >= maxQuota) {
+                sendQuotaReached(eliminados);
+                break;
+            }
+
+            const videos = obtenerVideos().filter((a) => !procesados.has(a.href));
+            if (videos.length === 0) {
+                sendFinished(eliminados);
+                break;
+            }
+
+            const videoMasViejo = videos[videos.length - 1];
+            procesados.add(videoMasViejo.href);
+
+            videoMasViejo.scrollIntoView({ behavior: "smooth", block: "center" });
+            await esperar(600, 1000);
+
+            sendStatus("Abriendo video más viejo...");
+            videoMasViejo.click();
+            await esperar(2200, 3200);
+
+            if (!window.__rwRunning) break;
+
+            let btnQuitar = buscarBotonQuitarCompartido();
+
+            if (!btnQuitar) {
+                const btnCompartir =
+                    document.querySelector('[data-e2e="browse-share"]') ||
+                    document.querySelector('[data-e2e="share-btn"]');
+
+                if (btnCompartir) {
+                    btnCompartir.click();
+                    await esperar(1200, 1800);
+                    btnQuitar = buscarBotonQuitarCompartido();
+                }
+            }
+
+            if (btnQuitar) {
+                btnQuitar.click();
+                eliminados++;
+                sendProgress(eliminados);
+                sendStatus("Eliminado #" + eliminados + " (más viejo)");
+                await esperar(1200, 1800);
+            } else {
+                sendStatus("No se halló el botón de quitar en este video, pasando al siguiente...");
+                await esperar(900, 1400);
+            }
+
+            const btnCerrar = document.querySelector('[data-e2e="browse-close"]');
+            if (btnCerrar) {
+                btnCerrar.click();
+            } else {
+                window.history.back();
+            }
+
+            await esperar(2200, 3800);
+
+            if (eliminados >= maxQuota) {
+                sendQuotaReached(eliminados);
+                break;
+            }
+
+            if (eliminados > 0 && eliminados % LIMITE_LOTE === 0 && window.__rwRunning) {
+                sendStatus("Pausa corta preventiva (15s)...");
+                await esperar(15000, 18000);
+            }
+        }
+    }
+
+    ejecutar();
 })();

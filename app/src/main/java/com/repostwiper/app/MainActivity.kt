@@ -1,8 +1,13 @@
 package com.repostwiper.app
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -11,12 +16,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
+
+    private lateinit var dashboardHost: View
+    private lateinit var dashboardScroll: View
+    private lateinit var bottomNav: BottomNavigationView
     private lateinit var webView: WebView
     private lateinit var txtStatus: TextView
     private lateinit var txtCounter: TextView
@@ -30,17 +43,48 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLogin: MaterialButton
     private lateinit var btnAction: MaterialButton
     private lateinit var btnReload: MaterialButton
+
+    private lateinit var prefs: SharedPreferences
+    private val handler = Handler(Looper.getMainLooper())
+
     private var isCleaning = false
+    private var isScanning = false
     private var loggedIn = false
-    private var removed = 0
+    private var sessionRemoved = 0
+    private var detectedTotal = 0
 
     private val scriptUrl = "https://raw.githubusercontent.com/aurora-tecnologic/repost-wiper/main/cleaner.js"
+
+    companion object {
+        private const val PREFS_NAME = "repostwiper_prefs"
+        private const val KEY_QUOTA_USED = "quota_used"
+        private const val KEY_COOLDOWN_UNTIL = "cooldown_until"
+        private const val KEY_WINDOW_START = "window_start"
+        private const val KEY_DETECTED_TOTAL = "detected_total"
+        private const val MAX_QUOTA = 250
+        private const val COOLDOWN_MS = 3L * 60L * 60L * 1000L
+    }
+
+    private val statusPoller = object : Runnable {
+        override fun run() {
+            checkSessionFromCookies()
+            refreshQuotaWindow()
+            updateHeaderAndQuotaUi()
+            handler.postDelayed(this, 2500L)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        detectedTotal = prefs.getInt(KEY_DETECTED_TOTAL, 0)
+
+        dashboardHost = findViewById(R.id.dashboardHost)
+        dashboardScroll = findViewById(R.id.dashboardScroll)
+        bottomNav = findViewById(R.id.bottomNav)
         webView = findViewById(R.id.webView)
         txtStatus = findViewById(R.id.txtStatus)
         txtCounter = findViewById(R.id.txtCounter)
@@ -55,31 +99,79 @@ class MainActivity : AppCompatActivity() {
         btnAction = findViewById(R.id.btnAction)
         btnReload = findViewById(R.id.btnReload)
 
-        setupWebView()
-        btnLogin.setOnClickListener { showTikTok() }
-        btnAction.setOnClickListener {
-            if (isCleaning) stopCleaning() else startCleaning()
-        }
-        btnReload.setOnClickListener {
-            if (webView.visibility == android.view.View.VISIBLE) webView.reload()
-            else Toast.makeText(this, "Abre primero la pestaña TikTok para actualizar.", Toast.LENGTH_SHORT).show()
+        // Evita que la barra de notificaciones tape la parte superior de TikTok y del panel
+        ViewCompat.setOnApplyWindowInsetsListener(dashboardHost) { view, insets ->
+            val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            view.setPadding(view.paddingLeft, topInset, view.paddingRight, view.paddingBottom)
+            insets
         }
 
-        findViewById<BottomNavigationView>(R.id.bottomNav).setOnItemSelectedListener { item ->
+        btnReload.text = "Detectar compartidos"
+
+        setupWebView()
+        webView.visibility = View.INVISIBLE
+
+        btnLogin.setOnClickListener {
+            bottomNav.selectedItemId = R.id.nav_account
+            showTikTok()
+        }
+
+        btnAction.setOnClickListener {
+            if (isCleaning) {
+                stopAllTasks("Limpieza detenida por ti.")
+            } else {
+                startCleaning()
+            }
+        }
+
+        btnReload.setOnClickListener {
+            if (isScanning) {
+                stopAllTasks("Detección cancelada.")
+            } else {
+                startScan()
+            }
+        }
+
+        bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_home -> {
-                    webView.visibility = android.view.View.GONE
-                    findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.VISIBLE
+                    showHome()
                     true
                 }
-                R.id.nav_account -> { showTikTok(); true }
-                R.id.nav_help -> {
-                    Toast.makeText(this, "1. Conecta TikTok. 2. Abre tu perfil y Compartidos. 3. Inicia y supervisa la limpieza.", Toast.LENGTH_LONG).show()
+                R.id.nav_account -> {
+                    showTikTok()
                     true
+                }
+                R.id.nav_help -> {
+                    showHelpDialog()
+                    false
                 }
                 else -> false
             }
         }
+
+        bottomNav.setOnItemReselectedListener { item ->
+            if (item.itemId == R.id.nav_account) {
+                webView.reload()
+                Toast.makeText(this, "Recargando TikTok...", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        checkSessionFromCookies()
+        refreshQuotaWindow()
+        updateHeaderAndQuotaUi()
+
+        // Precarga TikTok en segundo plano si ya existe sesión guardada
+        if (loggedIn) {
+            webView.loadUrl("https://www.tiktok.com/")
+        }
+
+        handler.postDelayed(statusPoller, 1500L)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(statusPoller)
+        super.onDestroy()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -90,29 +182,33 @@ class MainActivity : AppCompatActivity() {
             databaseEnabled = true
             loadWithOverviewMode = true
             useWideViewPort = true
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
-        }
-        webView.settings.apply {
-            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            useWideViewPort = true
-            loadWithOverviewMode = true
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            userAgentString =
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         }
+
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url ?: return false
                 val fullUrl = url.toString()
                 val host = url.host?.lowercase() ?: ""
+
                 if (url.scheme != "https" && url.scheme != "http") {
                     return true
                 }
-                if (host.contains("play.google.com") || host.contains("market.android.com") || host.contains("onelink.me") || host.contains("app.link") || fullUrl.contains("tiktok.com/download")) {
+                if (host.contains("play.google.com") ||
+                    host.contains("market.android.com") ||
+                    host.contains("onelink.me") ||
+                    host.contains("app.link") ||
+                    fullUrl.contains("tiktok.com/download")
+                ) {
                     return true
                 }
                 if (host == "m.tiktok.com") {
@@ -121,6 +217,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 return false
             }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 val isTikTok = url?.contains("tiktok.com") == true
                 if (isTikTok) {
@@ -128,99 +225,406 @@ class MainActivity : AppCompatActivity() {
                         "(function(){var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}m.content='width=1280';})();",
                         null
                     )
-                    loggedIn = true
-                    txtConnection.text = "● TikTok abierto"
-                    txtConnection.setTextColor(Color.rgb(30, 135, 91))
-                    btnAction.isEnabled = true
-                    txtStatus.text = "Página abierta. Entra a tu perfil y selecciona Compartidos."
+                    checkSessionFromCookies()
+                    updateHeaderAndQuotaUi()
                 }
             }
         }
     }
 
+    private fun checkSessionFromCookies(): Boolean {
+        val cookies = CookieManager.getInstance().getCookie("https://www.tiktok.com") ?: ""
+        val hasSessionCookie =
+            cookies.contains("sessionid=") ||
+                cookies.contains("sid_tt=") ||
+                cookies.contains("sessionid_ss=")
+
+        val wasLoggedIn = loggedIn
+        loggedIn = hasSessionCookie
+
+        if (loggedIn && !wasLoggedIn && !isCleaning && !isScanning) {
+            txtStatus.text = "Sesión detectada. Puedes detectar compartidos o iniciar la limpieza."
+        }
+        return loggedIn
+    }
+
+    private fun refreshQuotaWindow() {
+        val now = System.currentTimeMillis()
+        val used = prefs.getInt(KEY_QUOTA_USED, 0)
+        val cooldownUntil = prefs.getLong(KEY_COOLDOWN_UNTIL, 0L)
+        val windowStart = prefs.getLong(KEY_WINDOW_START, 0L)
+
+        if (cooldownUntil > 0L && now >= cooldownUntil) {
+            resetQuota()
+            return
+        }
+        if (used > 0 && windowStart > 0L && (now - windowStart) >= COOLDOWN_MS) {
+            resetQuota()
+        }
+    }
+
+    private fun resetQuota() {
+        prefs.edit()
+            .putInt(KEY_QUOTA_USED, 0)
+            .putLong(KEY_COOLDOWN_UNTIL, 0L)
+            .putLong(KEY_WINDOW_START, 0L)
+            .apply()
+    }
+
+    private fun getRemainingCooldownMs(): Long {
+        val cooldownUntil = prefs.getLong(KEY_COOLDOWN_UNTIL, 0L)
+        val remaining = cooldownUntil - System.currentTimeMillis()
+        return if (remaining > 0L) remaining else 0L
+    }
+
+    private fun formatRemainingTime(ms: Long): String {
+        val totalMinutes = ((ms + 59_999L) / 60_000L).coerceAtLeast(1L)
+        val hours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        return if (hours > 0) "${hours}h ${minutes}m" else "${minutes}m"
+    }
+
+    private fun updateHeaderAndQuotaUi() {
+        val quotaUsed = prefs.getInt(KEY_QUOTA_USED, 0)
+        val remainingCooldown = getRemainingCooldownMs()
+
+        if (loggedIn) {
+            btnLogin.text = "Ver TikTok"
+            btnAction.isEnabled = true
+            val countSuffix = if (detectedTotal > 0) " · $detectedTotal compartidos" else ""
+            txtConnection.text = "● Conectado$countSuffix"
+            txtConnection.setTextColor(Color.rgb(30, 135, 91))
+        } else {
+            btnLogin.text = "Conectar TikTok"
+            txtConnection.text = "● Sin conectar"
+            txtConnection.setTextColor(Color.rgb(180, 70, 70))
+        }
+
+        if (!isCleaning && !isScanning) {
+            if (remainingCooldown > 0L) {
+                txtRunState.text = "PAUSA 3H"
+                txtProgressHint.text =
+                    "Límite seguro $quotaUsed/$MAX_QUOTA · Disponible en ${formatRemainingTime(remainingCooldown)}"
+            } else if (detectedTotal > 0) {
+                txtProgressHint.text =
+                    "$detectedTotal compartidos detectados · Cuota segura: $quotaUsed/$MAX_QUOTA"
+            } else if (quotaUsed > 0) {
+                txtProgressHint.text = "Cuota usada en esta ventana: $quotaUsed/$MAX_QUOTA"
+            }
+        }
+    }
+
+    private fun showHome() {
+        // INVISIBLE mantiene el tamaño del WebView para que el motor siga trabajando en segundo plano
+        webView.visibility = View.INVISIBLE
+        dashboardScroll.visibility = View.VISIBLE
+        checkSessionFromCookies()
+        refreshQuotaWindow()
+        updateHeaderAndQuotaUi()
+    }
+
     private fun showTikTok() {
-        findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.GONE
-        webView.visibility = android.view.View.VISIBLE
-        if (webView.url.isNullOrBlank()) webView.loadUrl("https://www.tiktok.com/login")
+        dashboardScroll.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        if (webView.url.isNullOrBlank()) {
+            val targetUrl = if (checkSessionFromCookies()) "https://www.tiktok.com/" else "https://www.tiktok.com/login"
+            webView.loadUrl(targetUrl)
+        }
+    }
+
+    private fun ensureTikTokLoadedForAutomation(): Boolean {
+        if (!checkSessionFromCookies()) {
+            Toast.makeText(this, "Inicia sesión en TikTok primero.", Toast.LENGTH_LONG).show()
+            bottomNav.selectedItemId = R.id.nav_account
+            showTikTok()
+            return false
+        }
+        if (webView.url.isNullOrBlank() || webView.url?.contains("tiktok.com") != true) {
+            webView.loadUrl("https://www.tiktok.com/")
+            Toast.makeText(this, "Abriendo TikTok... espera 3 segundos y vuelve a tocar.", Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    private fun startScan() {
+        if (isCleaning) {
+            Toast.makeText(this, "Detén la limpieza antes de detectar compartidos.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!ensureTikTokLoadedForAutomation()) return
+
+        isScanning = true
+        btnReload.text = "Detener detección"
+        txtRunState.text = "ESCANEANDO"
+        txtStatus.text = "Entrando a Compartidos y contando tus videos..."
+        progress.isIndeterminate = true
+        txtPercent.text = "…"
+
+        injectRemoteScript(mode = "scan", maxQuota = MAX_QUOTA)
     }
 
     private fun startCleaning() {
-        if (!loggedIn || webView.visibility != android.view.View.VISIBLE) {
-            Toast.makeText(this, "Abre TikTok e inicia sesión primero.", Toast.LENGTH_LONG).show()
-            showTikTok()
+        if (isScanning) {
+            stopAllTasks("Cambiando a limpieza...")
+        }
+        if (!ensureTikTokLoadedForAutomation()) return
+
+        refreshQuotaWindow()
+        val remainingCooldown = getRemainingCooldownMs()
+        val quotaUsed = prefs.getInt(KEY_QUOTA_USED, 0)
+        val remainingQuota = (MAX_QUOTA - quotaUsed).coerceAtLeast(0)
+
+        if (remainingCooldown > 0L || remainingQuota <= 0) {
+            showCooldownDialog(remainingCooldown)
             return
         }
+
         isCleaning = true
+        sessionRemoved = 0
         btnAction.text = "Detener"
         txtRunState.text = "EN CURSO"
-        txtStatus.text = "Cargando el motor de limpieza…"
-        txtProgressHint.text = "El progreso se actualizará al retirar compartidos."
+        txtStatus.text = "Conectando con el motor inteligente..."
+        txtProgressHint.text = "Cuota disponible: $remainingQuota de $MAX_QUOTA · Del más viejo al más reciente"
+        progress.isIndeterminate = true
+
+        injectRemoteScript(mode = "clean", maxQuota = remainingQuota)
+    }
+
+    private fun injectRemoteScript(mode: String, maxQuota: Int) {
         Thread {
             try {
-                val connection = java.net.URL(scriptUrl).openConnection()
+                val urlWithBust = "$scriptUrl?t=${System.currentTimeMillis()}"
+                val connection = URL(urlWithBust).openConnection()
                 connection.connectTimeout = 10000
                 connection.readTimeout = 15000
                 val script = connection.getInputStream().bufferedReader().use { it.readText() }
+                val bootstrap = "window.__rwMode='$mode';window.__rwMaxQuota=$maxQuota;\n$script"
+
                 runOnUiThread {
-                    if (isCleaning) webView.evaluateJavascript(script, null)
+                    if (isCleaning || isScanning) {
+                        webView.evaluateJavascript(bootstrap, null)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     isCleaning = false
+                    isScanning = false
                     btnAction.text = "Iniciar limpieza"
+                    btnReload.text = "Detectar compartidos"
                     txtRunState.text = "ERROR"
                     txtStatus.text = "No se pudo descargar cleaner.js."
-                    Toast.makeText(this, "Comprueba tu conexión y el repositorio del motor.", Toast.LENGTH_LONG).show()
+                    progress.isIndeterminate = false
+                    Toast.makeText(this, "Comprueba tu conexión a internet.", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
     }
 
-    private fun stopCleaning() {
+    private fun stopAllTasks(message: String) {
         isCleaning = false
+        isScanning = false
         btnAction.text = "Iniciar limpieza"
+        btnReload.text = "Detectar compartidos"
         txtRunState.text = "PAUSADO"
-        txtStatus.text = "Limpieza detenida por ti."
+        txtStatus.text = message
+        progress.isIndeterminate = false
         webView.evaluateJavascript("if(window.stopCleaner) window.stopCleaner();", null)
+        updateHeaderAndQuotaUi()
+    }
+
+    private fun showCooldownDialog(remainingMs: Long) {
+        val waitText = if (remainingMs > 0L) formatRemainingTime(remainingMs) else "3h 0m"
+        AlertDialog.Builder(this)
+            .setTitle("Pausa preventiva de 3 horas")
+            .setMessage(
+                "Ya alcanzaste el límite recomendado de $MAX_QUOTA compartidos en este bloque.\n\n" +
+                    "Tiempo restante para recargar la cuota: $waitText.\n\n" +
+                    "Esperar evita bloqueos temporales silenciosos en TikTok."
+            )
+            .setPositiveButton("Entendido", null)
+            .setNegativeButton("Reiniciar cuota ahora") { _, _ ->
+                resetQuota()
+                updateHeaderAndQuotaUi()
+                Toast.makeText(this, "Cuota reiniciada. Toca Iniciar limpieza si deseas continuar.", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun showHelpDialog() {
+        val quotaUsed = prefs.getInt(KEY_QUOTA_USED, 0)
+        val remainingCooldown = getRemainingCooldownMs()
+        val quotaState = if (remainingCooldown > 0L) {
+            "En pausa (${formatRemainingTime(remainingCooldown)} restantes)"
+        } else {
+            "$quotaUsed / $MAX_QUOTA usados en este bloque"
+        }
+
+        val helpText = """
+            1. Conecta tu cuenta
+            Abre la pestaña TikTok e inicia sesión con tu correo, usuario o teléfono. La app detecta tu sesión automáticamente.
+
+            2. Detectar compartidos
+            Toca "Detectar compartidos" para que RepostWiper entre solo a tu perfil, baje hasta el final de tus compartidos y te muestre arriba cuántos tienes.
+
+            3. Limpieza inteligente (del más viejo al más reciente)
+            Al tocar "Iniciar limpieza", la app navega sola a Compartidos, baja hasta el video más antiguo y empieza a quitarlos en orden inverso. Puedes quedarte en Inicio viendo el progreso o ir a la pestaña TikTok para supervisarlo.
+
+            4. Protección de cuenta (250 cada 3 horas)
+            • Límite por bloque: 250 compartidos.
+            • Enfriamiento automático: 3 horas para evitar bloqueos temporales de TikTok.
+            • Pausas cortas: descansa ~15 segundos cada 25 videos para simular uso normal.
+            • Estado actual: $quotaState.
+
+            5. Consejos útiles
+            • Si aparece un captcha/rompecabezas, ve a la pestaña TikTok y resuélvelo manualmente.
+            • Si TikTok se traba, toca dos veces la pestaña TikTok abajo para recargar la página.
+        """.trimIndent()
+
+        AlertDialog.Builder(this)
+            .setTitle("Ayuda e información")
+            .setMessage(helpText)
+            .setPositiveButton("Entendido", null)
+            .setNeutralButton("Recargar TikTok") { _, _ ->
+                webView.reload()
+                Toast.makeText(this, "Recargando TikTok...", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun updateProgress(count: Int) {
-        removed = count.coerceAtLeast(0)
-        txtCounter.text = removed.toString()
-        // El motor no conoce el total de compartidos, así que no se inventa un porcentaje.
-        txtPercent.text = "—"
-        progress.isIndeterminate = true
-        txtProgressHint.text = "$removed retirados · total por determinar"
+        val newCount = count.coerceAtLeast(0)
+        val delta = (newCount - sessionRemoved).coerceAtLeast(0)
+        sessionRemoved = newCount
+
+        if (delta > 0) {
+            val now = System.currentTimeMillis()
+            val prevUsed = prefs.getInt(KEY_QUOTA_USED, 0)
+            val newUsed = (prevUsed + delta).coerceAtMost(MAX_QUOTA)
+            val editor = prefs.edit().putInt(KEY_QUOTA_USED, newUsed)
+            if (prevUsed == 0 || prefs.getLong(KEY_WINDOW_START, 0L) == 0L) {
+                editor.putLong(KEY_WINDOW_START, now)
+            }
+            if (newUsed >= MAX_QUOTA) {
+                editor.putLong(KEY_COOLDOWN_UNTIL, now + COOLDOWN_MS)
+            }
+            editor.apply()
+
+            if (detectedTotal > 0) {
+                detectedTotal = (detectedTotal - delta).coerceAtLeast(0)
+                prefs.edit().putInt(KEY_DETECTED_TOTAL, detectedTotal).apply()
+            }
+        }
+
+        val quotaUsed = prefs.getInt(KEY_QUOTA_USED, 0)
+        txtCounter.text = sessionRemoved.toString()
+
+        val initialTarget = sessionRemoved + detectedTotal
+        if (initialTarget > 0) {
+            val pct = ((sessionRemoved * 100) / initialTarget).coerceIn(0, 100)
+            progress.isIndeterminate = false
+            progress.progress = pct
+            txtPercent.text = "$pct%"
+            txtProgressHint.text = "$sessionRemoved eliminados · Restan $detectedTotal · Cuota: $quotaUsed/$MAX_QUOTA"
+        } else {
+            progress.isIndeterminate = true
+            txtPercent.text = "—"
+            txtProgressHint.text = "$sessionRemoved eliminados · Cuota: $quotaUsed/$MAX_QUOTA"
+        }
+        updateHeaderAndQuotaUi()
     }
 
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (webView.visibility == android.view.View.VISIBLE) {
-            webView.visibility = android.view.View.GONE
-            findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.VISIBLE
-        } else super.onBackPressed()
+        if (webView.visibility == View.VISIBLE) {
+            if (webView.canGoBack()) {
+                webView.goBack()
+            } else {
+                bottomNav.selectedItemId = R.id.nav_home
+                showHome()
+            }
+        } else {
+            super.onBackPressed()
+        }
     }
 
     inner class AndroidBridge {
-        @JavascriptInterface fun onProgress(count: Int) {
+        @JavascriptInterface
+        fun onDetected(total: Int) {
+            runOnUiThread {
+                detectedTotal = total.coerceAtLeast(0)
+                prefs.edit().putInt(KEY_DETECTED_TOTAL, detectedTotal).apply()
+                updateHeaderAndQuotaUi()
+            }
+        }
+
+        @JavascriptInterface
+        fun onScanFinished(total: Int) {
+            runOnUiThread {
+                isScanning = false
+                btnReload.text = "Detectar compartidos"
+                detectedTotal = total.coerceAtLeast(0)
+                prefs.edit().putInt(KEY_DETECTED_TOTAL, detectedTotal).apply()
+                progress.isIndeterminate = false
+                progress.progress = if (detectedTotal > 0) 100 else 0
+                txtPercent.text = "$detectedTotal"
+                txtRunState.text = "DETECTADO"
+                txtStatus.text = if (detectedTotal > 0) {
+                    "Se detectaron $detectedTotal compartidos listos para limpiar."
+                } else {
+                    "No se encontraron compartidos en tu perfil."
+                }
+                updateHeaderAndQuotaUi()
+            }
+        }
+
+        @JavascriptInterface
+        fun onProgress(count: Int) {
             runOnUiThread {
                 updateProgress(count)
                 sandPreview.playDissolve()
-                txtPreview.text = "¡Compartido retirado! Mira cómo se deshace en partículas."
+                txtPreview.text = "¡Compartido #$count retirado! (del más viejo al más reciente)"
             }
         }
-        @JavascriptInterface fun onStatus(message: String) {
+
+        @JavascriptInterface
+        fun onStatus(message: String) {
             runOnUiThread { txtStatus.text = message }
         }
-        @JavascriptInterface fun onFinished(total: Int) {
+
+        @JavascriptInterface
+        fun onQuotaReached(totalInSession: Int) {
             runOnUiThread {
                 isCleaning = false
                 btnAction.text = "Iniciar limpieza"
+                val now = System.currentTimeMillis()
+                prefs.edit()
+                    .putInt(KEY_QUOTA_USED, MAX_QUOTA)
+                    .putLong(KEY_COOLDOWN_UNTIL, now + COOLDOWN_MS)
+                    .apply()
+                txtRunState.text = "PAUSA 3H"
+                txtStatus.text = "Límite seguro de $MAX_QUOTA alcanzado ($totalInSession retirados ahora). Espera 3 horas."
+                progress.isIndeterminate = false
+                progress.progress = 100
+                txtPercent.text = "250"
+                updateHeaderAndQuotaUi()
+                showCooldownDialog(COOLDOWN_MS)
+            }
+        }
+
+        @JavascriptInterface
+        fun onFinished(total: Int) {
+            runOnUiThread {
+                isCleaning = false
+                isScanning = false
+                btnAction.text = "Iniciar limpieza"
+                btnReload.text = "Detectar compartidos"
                 txtRunState.text = "FINALIZADO"
                 txtStatus.text = "Proceso terminado. $total compartidos retirados."
                 txtPercent.text = "✓"
                 progress.isIndeterminate = false
                 progress.progress = 100
-                txtProgressHint.text = "Sesión de limpieza finalizada."
+                updateHeaderAndQuotaUi()
             }
         }
     }
