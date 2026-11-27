@@ -3,6 +3,7 @@
     window.__rwRunning = true;
 
     const mode = window.__rwMode || "clean";
+    const target = window.__rwTarget || "reposts"; // "reposts" | "favorites"
     const maxQuota = typeof window.__rwMaxQuota === "number" ? window.__rwMaxQuota : 250;
 
     let eliminados = 0;
@@ -10,6 +11,9 @@
     const LIMITE_LOTE = 25;
     const MAX_FALLOS_SEGUIDOS = 3;
     const procesados = new Set();
+
+    const esFavoritos = () => target === "favorites";
+    const nombreObjetivo = () => (esFavoritos() ? "guardados" : "compartidos");
 
     const bridge = () => window.AndroidBridge || null;
     const sendStatus = (msg) => { if (bridge()) bridge().onStatus(msg); };
@@ -49,7 +53,98 @@
         return st.display !== "none" && st.visibility !== "hidden" && parseFloat(st.opacity || "1") > 0.1;
     };
 
-    // Busca el elemento más pequeño/específico (nunca un contenedor gigante)
+    const esColorAmarillo = (color) => {
+        if (!color || color === "none" || color === "transparent") return false;
+        const c = color.trim().toLowerCase();
+        if (c.startsWith("#")) {
+            let hex = c.slice(1);
+            if (hex.length === 3) hex = hex.split("").map((x) => x + x).join("");
+            if (hex.length >= 6) {
+                const r = parseInt(hex.slice(0, 2), 16);
+                const g = parseInt(hex.slice(2, 4), 16);
+                const b = parseInt(hex.slice(4, 6), 16);
+                return r >= 200 && g >= 155 && b <= 105;
+            }
+        }
+        const m = c.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/);
+        if (!m) return false;
+        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+        const a = m[4] !== undefined ? Number(m[4]) : 1;
+        return a > 0.5 && r >= 200 && g >= 155 && b <= 105;
+    };
+
+    const tieneAmarilloEnElemento = (el, minSize = 10) => {
+        if (!el) return false;
+        const bg = window.getComputedStyle(el).backgroundColor;
+        if (esColorAmarillo(bg)) return true;
+
+        const nodos = [el, ...Array.from(el.querySelectorAll("svg, circle, rect, path, polygon, g, span, div"))];
+        for (const n of nodos) {
+            const st = window.getComputedStyle(n);
+            const fillAttr = n.getAttribute ? (n.getAttribute("fill") || "") : "";
+            const strokeAttr = n.getAttribute ? (n.getAttribute("stroke") || "") : "";
+            if (
+                esColorAmarillo(st.backgroundColor) ||
+                esColorAmarillo(st.fill) ||
+                esColorAmarillo(st.color) ||
+                esColorAmarillo(fillAttr) ||
+                esColorAmarillo(strokeAttr)
+            ) {
+                const r = n.getBoundingClientRect();
+                if (r.width >= minSize && r.height >= minSize) return true;
+            }
+        }
+        return false;
+    };
+
+    // Inspecciona SOLO el elemento y su botón directo (nunca contenedores padres grandes)
+    const infoPropia = (el) => {
+        if (!el) return "";
+        const clickEl = el.closest ? (el.closest('button, a, [role="button"]') || el) : el;
+        const partes = [el, clickEl].map((n) => {
+            if (!n) return "";
+            const href = n.getAttribute ? (n.getAttribute("href") || "") : "";
+            const e2e = n.getAttribute ? (n.getAttribute("data-e2e") || "") : "";
+            const aria = n.getAttribute ? (n.getAttribute("aria-label") || "") : "";
+            const title = n.getAttribute ? (n.getAttribute("title") || "") : "";
+            const txt = (n.innerText || "").slice(0, 60);
+            return [href, e2e, aria, title, txt].join(" ");
+        });
+        return normalizar(partes.join(" "));
+    };
+
+    const PROHIBIDAS_COMUNES = [
+        "like", "me gusta", "digg",
+        "comment", "coment",
+        "follow", "seguir",
+        "send", "enviar", "message", "mensaje", "direct",
+        "whatsapp", "facebook", "twitter", "telegram", "linkedin", "reddit", "pinterest", "email", "mailto",
+        "embed", "insertar", "copy", "copiar", "report", "denunciar", "music", "sonido", "sound"
+    ];
+
+    const esProhibidoParaRepost = (el) => {
+        const info = infoPropia(el);
+        const extras = ["collect", "favorite", "favorito", "bookmark", "guardar", "guardado", "save"];
+        if (PROHIBIDAS_COMUNES.some((p) => info.includes(p))) return true;
+        if (extras.some((p) => info.includes(p))) return true;
+        const a = el.closest ? el.closest("a[href]") : null;
+        if (a) {
+            const href = normalizar(a.getAttribute("href"));
+            if (href && !href.includes("tiktok.com") && !href.startsWith("#") && !href.startsWith("javascript")) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const esProhibidoParaFavoritos = (el) => {
+        const info = infoPropia(el);
+        const extras = ["repost", "compartid", "share"];
+        if (PROHIBIDAS_COMUNES.some((p) => info.includes(p))) return true;
+        if (extras.some((p) => info.includes(p))) return true;
+        return false;
+    };
+
     const buscarElementoTextoSeguro = (selector, textos, maxLen = 45) => {
         const candidatos = Array.from(document.querySelectorAll(selector)).filter((el) => {
             if (!esVisible(el)) return false;
@@ -62,112 +157,76 @@
         return candidatos[0];
     };
 
-    // Lista negra estricta: bloquea cualquier botón de like, favorito, comentar, enviar o redes
-    const PALABRAS_PROHIBIDAS = [
-        "like", "me gusta", "digg",
-        "comment", "comentar",
-        "collect", "favorite", "favorito", "bookmark", "guardar", "save",
-        "follow", "seguir",
-        "send", "enviar", "message", "mensaje", "direct", "dm",
-        "whatsapp", "facebook", "twitter", "telegram", "linkedin", "reddit", "pinterest", "email", "mailto",
-        "embed", "insertar", "copy", "copiar", "report", "denunciar", "music", "sonido", "sound"
-    ];
+    const normalizarPostUrl = (href) => {
+        if (!href) return null;
+        if (!href.includes("/video/") && !href.includes("/photo/")) return null;
+        return href.split("?")[0].split("#")[0];
+    };
 
-    const esElementoProhibido = (el) => {
-        if (!el) return true;
-        let nodo = el;
-        for (let i = 0; i < 4 && nodo; i++) {
-            const href = normalizar(nodo.getAttribute ? nodo.getAttribute("href") : "");
-            const e2e = normalizar(nodo.getAttribute ? nodo.getAttribute("data-e2e") : "");
-            const aria = normalizar(nodo.getAttribute ? nodo.getAttribute("aria-label") : "");
-            const title = normalizar(nodo.getAttribute ? nodo.getAttribute("title") : "");
-            const txt = normalizar(nodo.innerText);
-            const combinado = [href, e2e, aria, title, txt].join(" ");
+    const buscarTabObjetivo = () => {
+        const selectores = esFavoritos()
+            ? ['[data-e2e="favorites-tab"]', '[data-e2e="favorite-tab"]', '[data-e2e="collect-tab"]']
+            : ['[data-e2e="repost-tab"]', '[data-e2e="reposts-tab"]'];
 
-            if (href && !href.includes("tiktok.com") && !href.startsWith("#") && !href.startsWith("javascript")) {
-                return true;
-            }
-            if (PALABRAS_PROHIBIDAS.some((p) => combinado.includes(p))) {
-                return true;
-            }
-            nodo = nodo.parentElement;
+        for (const sel of selectores) {
+            const el = document.querySelector(sel);
+            if (el && esVisible(el)) return el;
         }
-        return false;
-    };
 
-    const esColorAmarillo = (color) => {
-        if (!color || color === "none" || color === "transparent") return false;
-        const c = color.trim().toLowerCase();
-        if (c.startsWith("#")) {
-            let hex = c.slice(1);
-            if (hex.length === 3) hex = hex.split("").map((x) => x + x).join("");
-            if (hex.length >= 6) {
-                const r = parseInt(hex.slice(0, 2), 16);
-                const g = parseInt(hex.slice(2, 4), 16);
-                const b = parseInt(hex.slice(4, 6), 16);
-                return r >= 205 && g >= 165 && b <= 95;
-            }
-        }
-        const m = c.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/);
-        if (!m) return false;
-        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
-        const a = m[4] !== undefined ? Number(m[4]) : 1;
-        return a > 0.5 && r >= 205 && g >= 165 && b <= 95;
-    };
+        const palabras = esFavoritos()
+            ? ["favoritos", "guardados", "favorites", "saved", "bookmarks"]
+            : ["compartidos", "publicaciones compartidas", "reposts"];
 
-    const tieneInsigniaCompartido = () => {
-        return !!buscarElementoTextoSeguro("span, p, div", [
-            "lo compartiste",
-            "you reposted",
-            "reposted by you",
-            "compartido por ti"
-        ], 40);
-    };
-
-    const buscarTabCompartidos = () => {
-        const directo = document.querySelector('[data-e2e="repost-tab"]');
-        if (directo && esVisible(directo)) return directo;
-
-        const tabs = Array.from(document.querySelectorAll('p, span, button, [role="tab"]')).filter((el) => {
+        const tabs = Array.from(document.querySelectorAll('p, span, button, [role="tab"], div')).filter((el) => {
             if (!esVisible(el)) return false;
-            const limpio = normalizar(el.innerText).replace(/[0-9.,km\s]/g, "");
-            return limpio === "compartidos" || limpio === "reposts";
+            const txt = normalizar(el.innerText);
+            if (!txt || txt.length > 35) return false;
+            const limpio = txt.replace(/[0-9.,km\s]/g, "");
+            return palabras.some((p) => limpio === p.replace(/\s/g, "") || txt === p);
         });
+
         if (tabs.length === 0) return null;
+        tabs.sort((a, b) => normalizar(a.innerText).length - normalizar(b.innerText).length);
         return tabs[0].closest('[role="tab"], button, p, div') || tabs[0];
     };
 
-    const estaEnTabCompartidos = () => {
-        if (document.querySelector('[data-e2e="user-repost-item-list"], [data-e2e="user-repost-item"]')) {
-            return true;
+    const estaEnTabObjetivo = () => {
+        if (esFavoritos()) {
+            if (document.querySelector('[data-e2e="favorites-item-list"], [data-e2e="favorites-item"], [data-e2e="user-favorite-item"]')) {
+                return true;
+            }
+        } else {
+            if (document.querySelector('[data-e2e="user-repost-item-list"], [data-e2e="user-repost-item"]')) {
+                return true;
+            }
         }
-        const tab = buscarTabCompartidos();
+        const tab = buscarTabObjetivo();
         if (!tab) return false;
         if (tab.getAttribute("aria-selected") === "true") return true;
         const st = window.getComputedStyle(tab);
         return parseInt(st.fontWeight || "400", 10) >= 600;
     };
 
-    const normalizarVideoUrl = (href) => {
-        if (!href || !href.includes("/video/")) return null;
-        return href.split("?")[0].split("#")[0];
-    };
+    const obtenerPostsEnDOM = () => {
+        const selectorEspecifico = esFavoritos()
+            ? '[data-e2e="favorites-item"] a, [data-e2e="favorites-item-list"] a, [data-e2e="user-favorite-item"] a'
+            : '[data-e2e="user-repost-item"] a, [data-e2e="user-repost-item-list"] a';
 
-    const obtenerVideosEnDOM = () => {
-        let links = Array.from(
-            document.querySelectorAll('[data-e2e="user-repost-item"] a[href*="/video/"], [data-e2e="user-repost-item-list"] a[href*="/video/"]')
-        );
+        let links = Array.from(document.querySelectorAll(selectorEspecifico));
 
-        // Solo usar respaldo genérico si estamos confirmadamente en la pestaña Compartidos
-        // y excluyendo videos propios o me gusta
-        if (links.length === 0 && estaEnTabCompartidos()) {
-            links = Array.from(document.querySelectorAll('div[class*="DivItemContainer"] a[href*="/video/"]'))
-                .filter((a) => !a.closest('[data-e2e="user-post-item"], [data-e2e="user-liked-item"], [data-e2e="favorites-item"]'));
+        if (links.length === 0 && estaEnTabObjetivo()) {
+            const excluir = esFavoritos()
+                ? '[data-e2e="user-post-item"], [data-e2e="user-liked-item"], [data-e2e="user-repost-item"]'
+                : '[data-e2e="user-post-item"], [data-e2e="user-liked-item"], [data-e2e="favorites-item"]';
+
+            links = Array.from(
+                document.querySelectorAll('div[class*="DivItemContainer"] a, main a[href*="/video/"], main a[href*="/photo/"]')
+            ).filter((a) => !a.closest(excluir) && !a.closest('nav, [data-e2e="nav-side"]'));
         }
 
         const vistos = new Set();
         return links.filter((a) => {
-            const url = normalizarVideoUrl(a.href);
+            const url = normalizarPostUrl(a.href);
             if (!url || vistos.has(url)) return false;
             vistos.add(url);
             return true;
@@ -182,10 +241,10 @@
         }
     };
 
-    async function irACompartidos() {
+    async function irAPestanaObjetivo() {
         await cerrarVideoSiAbierto();
 
-        let tab = buscarTabCompartidos();
+        let tab = buscarTabObjetivo();
 
         if (!tab) {
             sendStatus("Navegando a tu perfil...");
@@ -202,51 +261,74 @@
 
         if (!window.__rwRunning) return false;
 
-        tab = buscarTabCompartidos();
+        tab = buscarTabObjetivo();
         if (tab) {
-            sendStatus("Abriendo pestaña Compartidos...");
+            sendStatus("Abriendo pestaña " + (esFavoritos() ? "Guardados (Favoritos)" : "Compartidos") + "...");
             tab.click();
             await esperar(2500, 3500);
+
+            // Si estamos en Favoritos y hay sub-pestaña "Videos" / "Publicaciones", asegúrala activa
+            if (esFavoritos()) {
+                const subTabVideos = buscarElementoTextoSeguro('button, span, div, p', ["vídeos", "videos", "publicaciones"], 18);
+                if (subTabVideos && subTabVideos !== tab && subTabVideos.getBoundingClientRect().top > tab.getBoundingClientRect().top) {
+                    subTabVideos.click();
+                    await esperar(1400, 2000);
+                }
+            }
             return true;
         }
 
-        return estaEnTabCompartidos();
+        return estaEnTabObjetivo();
     }
+
+    const hacerScrollAbajo = (ultimoElemento) => {
+        if (ultimoElemento) {
+            try {
+                ultimoElemento.scrollIntoView({ behavior: "auto", block: "end" });
+            } catch (_) {}
+        }
+        window.scrollBy(0, 950);
+        const h = Math.max(
+            document.body ? document.body.scrollHeight : 0,
+            document.documentElement ? document.documentElement.scrollHeight : 0
+        );
+        window.scrollTo(0, h);
+    };
 
     async function escanearHastaElMasViejo() {
         const acumulados = new Set();
         let sinNuevos = 0;
 
-        while (window.__rwRunning && sinNuevos < 5) {
-            const enDom = obtenerVideosEnDOM();
+        while (window.__rwRunning && sinNuevos < 6) {
+            const enDom = obtenerPostsEnDOM();
             const antes = acumulados.size;
 
             for (const a of enDom) {
-                const u = normalizarVideoUrl(a.href);
+                const u = normalizarPostUrl(a.href);
                 if (u) acumulados.add(u);
             }
 
             sendDetected(acumulados.size);
             sendStatus(
                 mode === "scan"
-                    ? "Contando compartidos (" + acumulados.size + " únicos)..."
-                    : "Bajando al más viejo (" + acumulados.size + " encontrados)..."
+                    ? "Contando " + nombreObjetivo() + " (" + acumulados.size + " encontrados)..."
+                    : "Bajando al más viejo (" + acumulados.size + " " + nombreObjetivo() + ")..."
             );
 
-            if (enDom.length > 0) {
-                enDom[enDom.length - 1].scrollIntoView({ behavior: "auto", block: "end" });
+            hacerScrollAbajo(enDom.length > 0 ? enDom[enDom.length - 1] : null);
+            await esperar(1900, 2600);
+
+            // Si se estanca 2 veces, hace un leve impulso arriba/abajo para disparar la carga infinita
+            if (sinNuevos === 2) {
+                window.scrollBy(0, -350);
+                await esperar(500, 800);
+                hacerScrollAbajo(null);
+                await esperar(1800, 2400);
             }
-            const h = Math.max(
-                document.body ? document.body.scrollHeight : 0,
-                document.documentElement ? document.documentElement.scrollHeight : 0
-            );
-            window.scrollTo(0, h);
 
-            await esperar(2000, 2700);
-
-            const despuesDom = obtenerVideosEnDOM();
+            const despuesDom = obtenerPostsEnDOM();
             for (const a of despuesDom) {
-                const u = normalizarVideoUrl(a.href);
+                const u = normalizarPostUrl(a.href);
                 if (u) acumulados.add(u);
             }
 
@@ -261,9 +343,9 @@
         return acumulados.size;
     }
 
-    // Detecta ÚNICAMENTE el botón seguro de quitar compartido
-    function buscarBotonQuitarCompartidoSeguro() {
-        // 1. Texto explícito de eliminar compartido (100% seguro)
+    // ========== MODO COMPARTIDOS: BOTÓN CIRCULAR AMARILLO CON CHULITO ==========
+    function buscarBotonCompartidoAmarillo() {
+        // 1. Texto explícito de eliminar compartido
         const porTexto = buscarElementoTextoSeguro("button, span, div, p, a", [
             "eliminar publicación compartida",
             "eliminar publicacion compartida",
@@ -271,61 +353,50 @@
             "remove repost",
             "undo repost"
         ], 45);
-        if (porTexto && !esElementoProhibido(porTexto)) {
-            return { el: porTexto.closest("button, a, [role='button']") || porTexto, tipo: "texto" };
+        if (porTexto && !esProhibidoParaRepost(porTexto)) {
+            return { el: porTexto.closest('button, a, [role="button"]') || porTexto, tipo: "texto" };
         }
 
-        // Si NO dice "Lo compartiste", jamás tocamos botones de ícono (evita volver a compartir o tocar otro botón)
-        if (!tieneInsigniaCompartido()) {
-            return null;
-        }
-
-        // 2. Atributo data-e2e o aria-label explícito de repost (excluyendo pestaña e ítems)
+        // 2. Atributo explícito de repost
         const explicitos = Array.from(document.querySelectorAll(
-            '[data-e2e*="repost"], button[aria-label*="repost" i], button[aria-label*="compartid" i], a[aria-label*="repost" i]'
+            '[data-e2e*="repost"], button[aria-label*="repost" i], a[aria-label*="repost" i], button[aria-label*="compartid" i], a[aria-label*="compartid" i]'
         )).filter((el) => {
-            if (!esVisible(el) || esElementoProhibido(el)) return false;
+            if (!esVisible(el) || esProhibidoParaRepost(el)) return false;
             const e2e = normalizar(el.getAttribute("data-e2e"));
-            if (e2e.includes("tab") || e2e.includes("item")) return false;
-            return true;
+            return !e2e.includes("tab") && !e2e.includes("item");
         });
         if (explicitos.length > 0) {
-            return { el: explicitos[0], tipo: "repost-attr" };
+            return { el: explicitos[0], tipo: "attr" };
         }
 
-        // 3. Botón circular amarillo de TikTok Web escritorio (sin números, tamaño 20-52px, fuera de la lista negra)
-        const candidatos = Array.from(document.querySelectorAll('button, a, div[role="button"], span[role="button"]'));
-        for (const el of candidatos) {
-            if (!esVisible(el) || esElementoProhibido(el)) continue;
+        // 3. Círculo amarillo en la fila de compartir (sin números, 20-56px, cuadrado/circular)
+        const candidatos = Array.from(
+            document.querySelectorAll('button, a, div[role="button"], span[role="button"], div[class*="Share"] > *, div[class*="Action"] svg')
+        );
+
+        const vistos = new Set();
+        for (const nodo of candidatos) {
+            const el = nodo.tagName.toLowerCase() === "svg"
+                ? (nodo.closest('button, a, [role="button"], div, span') || nodo)
+                : nodo;
+            if (!el || vistos.has(el)) continue;
+            vistos.add(el);
+
+            if (!esVisible(el) || esProhibidoParaRepost(el)) continue;
 
             const r = el.getBoundingClientRect();
-            if (r.width < 20 || r.width > 54 || r.height < 20 || r.height > 54) continue;
-            if (Math.abs(r.width - r.height) > 12) continue;
+            if (r.width < 20 || r.width > 56 || r.height < 20 || r.height > 56) continue;
+            if (Math.abs(r.width - r.height) > 14) continue;
 
-            // Los botones de Like/Comentar/Favorito tienen números cerca o dentro; el círculo amarillo de compartir NO
+            // Excluye botones con números (Like/Comentar/Guardados tienen contador)
             const txt = normalizar(el.innerText);
             if (/\d/.test(txt)) continue;
 
-            const bg = window.getComputedStyle(el).backgroundColor;
-            let tieneFondoAmarillo = esColorAmarillo(bg);
+            // También excluye si su padre inmediato es un botón con número (caso bookmark amarillo)
+            const padreBtn = el.closest("button");
+            if (padreBtn && /\d/.test(normalizar(padreBtn.innerText))) continue;
 
-            if (!tieneFondoAmarillo) {
-                const formas = el.querySelectorAll("circle, rect, path, svg");
-                for (const f of formas) {
-                    const fillAttr = f.getAttribute("fill") || "";
-                    const fillCss = window.getComputedStyle(f).fill || "";
-                    if (esColorAmarillo(fillAttr) || esColorAmarillo(fillCss)) {
-                        // Asegura que sea un círculo/badge grande y no un ícono pequeño de favorito
-                        const fr = f.getBoundingClientRect();
-                        if (fr.width >= 18 && fr.height >= 18) {
-                            tieneFondoAmarillo = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (tieneFondoAmarillo) {
+            if (tieneAmarilloEnElemento(el, 16)) {
                 return { el, tipo: "circulo-amarillo" };
             }
         }
@@ -333,37 +404,17 @@
         return null;
     }
 
-    async function intentarQuitarCompartidoEnVideo() {
-        let objetivo = buscarBotonQuitarCompartidoSeguro();
+    async function quitarCompartidoEnVideo() {
+        const objetivo = buscarBotonCompartidoAmarillo();
+        if (!objetivo) return { ok: false };
 
-        // Si no apareció directo, solo abrimos el menú de "Compartir" para buscar el texto exacto "Eliminar publicación compartida"
-        if (!objetivo && tieneInsigniaCompartido()) {
-            const btnMenuCompartir = document.querySelector('[data-e2e="browse-share"], [data-e2e="share-btn"]');
-            if (btnMenuCompartir && esVisible(btnMenuCompartir)) {
-                btnMenuCompartir.click();
-                await esperar(1200, 1700);
-                const soloTexto = buscarElementoTextoSeguro("button, span, div, p, a", [
-                    "eliminar publicación compartida",
-                    "eliminar publicacion compartida",
-                    "quitar compartido",
-                    "remove repost",
-                    "undo repost"
-                ], 45);
-                if (soloTexto && !esElementoProhibido(soloTexto)) {
-                    objetivo = { el: soloTexto.closest("button, a, [role='button']") || soloTexto, tipo: "texto" };
-                }
-            }
-        }
+        const svgAntes = objetivo.el.innerHTML;
+        const ariaAntes = infoPropia(objetivo.el);
 
-        if (!objetivo) {
-            return { ok: false, motivo: "no-encontrado" };
-        }
-
-        const teniaInsigniaAntes = tieneInsigniaCompartido();
         objetivo.el.click();
-        await esperar(1400, 2000);
+        await esperar(1400, 2100);
 
-        // Si el clic abrió un submenú de confirmación, tocamos el texto exacto
+        // Si se abrió un menú de confirmación textual, tócalo
         const confirmacion = buscarElementoTextoSeguro("button, span, div, p", [
             "eliminar publicación compartida",
             "eliminar publicacion compartida",
@@ -371,29 +422,106 @@
             "remove repost",
             "undo repost"
         ], 45);
-        if (confirmacion && !esElementoProhibido(confirmacion)) {
+        if (confirmacion && !esProhibidoParaRepost(confirmacion)) {
             confirmacion.click();
             await esperar(1400, 2000);
             return { ok: true };
         }
 
-        // Confirmación real: verificar que "Lo compartiste" desapareció
-        if (objetivo.tipo === "texto") {
-            return { ok: true };
-        }
-        if (teniaInsigniaAntes && !tieneInsigniaCompartido()) {
-            return { ok: true };
+        // Verificación real: el chulito del centro desapareció (cambió el SVG o el aria-label)
+        if (objetivo.tipo === "texto") return { ok: true };
+        if (objetivo.el.innerHTML !== svgAntes) return { ok: true };
+        if (infoPropia(objetivo.el) !== ariaAntes) return { ok: true };
+
+        // O apareció un aviso/toast de TikTok confirmando la eliminación
+        const toast = buscarElementoTextoSeguro("div, span, p", [
+            "elimin", "quitar", "removed", "repost"
+        ], 70);
+        if (toast) return { ok: true };
+
+        return { ok: false };
+    }
+
+    // ========== MODO GUARDADOS: BOTÓN DE MARCADOR (FAVORITOS) ==========
+    function buscarBotonGuardadoSeguro() {
+        // 1. Por data-e2e o aria-label explícito de favoritos/guardados/bookmark
+        const explicitos = Array.from(document.querySelectorAll(
+            '[data-e2e*="collect"], [data-e2e*="bookmark"], [data-e2e*="favorit"], ' +
+            'button[aria-label*="favorit" i], button[aria-label*="guard" i], ' +
+            'button[aria-label*="bookmark" i], button[aria-label*="collect" i], button[aria-label*="save" i]'
+        )).filter((el) => {
+            if (!esVisible(el)) return false;
+            const e2e = normalizar(el.getAttribute("data-e2e"));
+            if (e2e.includes("tab") || e2e.includes("item")) return false;
+            const btn = el.closest('button, [role="button"]') || el;
+            return !esProhibidoParaFavoritos(btn);
+        });
+
+        if (explicitos.length > 0) {
+            const btn = explicitos[0].closest('button, [role="button"]') || explicitos[0];
+            return btn;
         }
 
-        return { ok: false, motivo: "sin-confirmar" };
+        // 2. Respaldo exacto de escritorio: botón justo a la derecha del botón de Comentarios (el 3ro: Like, Comentarios, Guardados)
+        const iconoComentarios = document.querySelector(
+            '[data-e2e="browse-comment-icon"], [data-e2e="comment-icon"], button[aria-label*="coment" i], button[aria-label*="comment" i]'
+        );
+        if (iconoComentarios && esVisible(iconoComentarios)) {
+            const btnComentarios = iconoComentarios.closest("button") || iconoComentarios;
+            const fila = btnComentarios.parentElement;
+            if (fila) {
+                const botones = Array.from(fila.querySelectorAll("button")).filter((b) => esVisible(b));
+                const idx = botones.indexOf(btnComentarios);
+                if (idx >= 0 && idx + 1 < botones.length) {
+                    const candidato = botones[idx + 1];
+                    if (!esProhibidoParaFavoritos(candidato)) {
+                        return candidato;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    async function quitarGuardadoEnVideo() {
+        const btn = buscarBotonGuardadoSeguro();
+        if (!btn) return { ok: false };
+
+        const svgAntes = btn.innerHTML;
+        const amarilloAntes = tieneAmarilloEnElemento(btn, 8);
+        const pressedAntes = btn.getAttribute("aria-pressed");
+        const textoAntes = normalizar(btn.innerText);
+
+        // Si explícitamente dice que NO está guardado (aria-pressed="false" y no está amarillo), no lo tocamos
+        if (pressedAntes === "false" && !amarilloAntes) {
+            return { ok: false };
+        }
+
+        btn.click();
+        await esperar(1400, 2100);
+
+        const amarilloDespues = tieneAmarilloEnElemento(btn, 8);
+        const pressedDespues = btn.getAttribute("aria-pressed");
+        const textoDespues = normalizar(btn.innerText);
+
+        if (amarilloAntes && !amarilloDespues) return { ok: true };
+        if (pressedAntes !== pressedDespues) return { ok: true };
+        if (btn.innerHTML !== svgAntes) return { ok: true };
+        if (textoAntes !== textoDespues) return { ok: true };
+
+        return { ok: false };
     }
 
     async function ejecutar() {
-        const listo = await irACompartidos();
+        const listo = await irAPestanaObjetivo();
         if (!window.__rwRunning) return;
 
         if (!listo) {
-            sendStatus("No veo la pestaña Compartidos. Abre tu perfil en la pestaña TikTok y vuelve a intentar.");
+            sendStatus(
+                "No veo la pestaña " + (esFavoritos() ? "Guardados/Favoritos" : "Compartidos") +
+                ". Abre tu perfil en la pestaña TikTok y vuelve a intentar."
+            );
             if (mode === "scan") sendScanFinished(0);
             else sendFinished(0);
             return;
@@ -418,43 +546,44 @@
                 break;
             }
 
-            let videos = obtenerVideosEnDOM().filter((a) => !procesados.has(normalizarVideoUrl(a.href)));
+            let posts = obtenerPostsEnDOM().filter((a) => !procesados.has(normalizarPostUrl(a.href)));
 
-            // Si ya procesamos los del fondo, subimos un poco para revelar los siguientes más antiguos
-            if (videos.length === 0) {
-                window.scrollBy(0, -700);
+            if (posts.length === 0) {
+                window.scrollBy(0, -750);
                 await esperar(1200, 1700);
-                videos = obtenerVideosEnDOM().filter((a) => !procesados.has(normalizarVideoUrl(a.href)));
+                posts = obtenerPostsEnDOM().filter((a) => !procesados.has(normalizarPostUrl(a.href)));
             }
 
-            if (videos.length === 0) {
+            if (posts.length === 0) {
                 sendFinished(eliminados);
                 break;
             }
 
-            const videoMasViejo = videos[videos.length - 1];
-            const videoUrl = normalizarVideoUrl(videoMasViejo.href);
-            procesados.add(videoUrl);
+            const postMasViejo = posts[posts.length - 1];
+            const postUrl = normalizarPostUrl(postMasViejo.href);
+            procesados.add(postUrl);
 
-            videoMasViejo.scrollIntoView({ behavior: "smooth", block: "center" });
+            postMasViejo.scrollIntoView({ behavior: "smooth", block: "center" });
             await esperar(600, 1000);
 
-            sendStatus("Abriendo video más viejo...");
-            videoMasViejo.click();
+            sendStatus("Abriendo " + (esFavoritos() ? "guardado" : "compartido") + " más viejo...");
+            postMasViejo.click();
             await esperar(2400, 3400);
 
             if (!window.__rwRunning) break;
 
-            const resultado = await intentarQuitarCompartidoEnVideo();
+            const resultado = esFavoritos()
+                ? await quitarGuardadoEnVideo()
+                : await quitarCompartidoEnVideo();
 
             if (resultado.ok) {
                 fallosSeguidos = 0;
                 eliminados++;
                 sendProgress(eliminados);
-                sendStatus("Eliminado #" + eliminados + " (verificado)");
+                sendStatus("Retirado #" + eliminados + " (" + nombreObjetivo() + ", verificado)");
             } else {
                 fallosSeguidos++;
-                sendStatus("Botón seguro no confirmado (" + fallosSeguidos + "/" + MAX_FALLOS_SEGUIDOS + "). Sin clics extra.");
+                sendStatus("Botón no confirmado (" + fallosSeguidos + "/" + MAX_FALLOS_SEGUIDOS + "). Sin clics extra.");
             }
 
             const btnCerrar = document.querySelector('[data-e2e="browse-close"]');
@@ -467,7 +596,7 @@
             await esperar(2200, 3600);
 
             if (fallosSeguidos >= MAX_FALLOS_SEGUIDOS) {
-                sendStatus("Detenido por seguridad: TikTok cambió el botón de quitar compartido. No se tocó nada indebido.");
+                sendStatus("Detenido por seguridad: no se confirmó el cambio del botón. No se tocó nada indebido.");
                 sendFinished(eliminados);
                 break;
             }
