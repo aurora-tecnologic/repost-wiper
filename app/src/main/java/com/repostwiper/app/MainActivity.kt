@@ -1,6 +1,7 @@
 package com.repostwiper.app
 
 import android.annotation.SuppressLint
+import android.graphics.Color
 import android.os.Bundle
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -8,23 +9,32 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import java.net.URL
+import com.google.android.material.bottomnavigation.BottomNavigationView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
 
 class MainActivity : AppCompatActivity() {
-
     private lateinit var webView: WebView
     private lateinit var txtStatus: TextView
     private lateinit var txtCounter: TextView
-    private lateinit var btnAction: Button
-    private lateinit var btnReload: Button
-
+    private lateinit var txtConnection: TextView
+    private lateinit var txtRunState: TextView
+    private lateinit var txtPercent: TextView
+    private lateinit var txtProgressHint: TextView
+    private lateinit var txtPreview: TextView
+    private lateinit var progress: LinearProgressIndicator
+    private lateinit var sandPreview: SandDissolveView
+    private lateinit var btnLogin: MaterialButton
+    private lateinit var btnAction: MaterialButton
+    private lateinit var btnReload: MaterialButton
     private var isCleaning = false
+    private var loggedIn = false
+    private var removed = 0
 
-    private val SCRIPT_URL = "https://raw.githubusercontent.com/aurora-tecnologic/repost-wiper/main/cleaner.js"
+    private val scriptUrl = "https://raw.githubusercontent.com/aurora-tecnologic/repost-wiper/main/cleaner.js"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,78 +44,109 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         txtStatus = findViewById(R.id.txtStatus)
         txtCounter = findViewById(R.id.txtCounter)
+        txtConnection = findViewById(R.id.txtConnection)
+        txtRunState = findViewById(R.id.txtRunState)
+        txtPercent = findViewById(R.id.txtPercent)
+        txtProgressHint = findViewById(R.id.txtProgressHint)
+        txtPreview = findViewById(R.id.txtPreview)
+        progress = findViewById(R.id.progressCleaning)
+        sandPreview = findViewById(R.id.sandPreview)
+        btnLogin = findViewById(R.id.btnLogin)
         btnAction = findViewById(R.id.btnAction)
         btnReload = findViewById(R.id.btnReload)
 
         setupWebView()
-
+        btnLogin.setOnClickListener { showTikTok() }
         btnAction.setOnClickListener {
-            if (!isCleaning) {
-                startCleaning()
-            } else {
-                stopCleaning()
+            if (isCleaning) stopCleaning() else startCleaning()
+        }
+        btnReload.setOnClickListener {
+            if (webView.visibility == android.view.View.VISIBLE) webView.reload()
+            else Toast.makeText(this, "Abre primero la pestaña TikTok para actualizar.", Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<BottomNavigationView>(R.id.bottomNav).setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_home -> {
+                    webView.visibility = android.view.View.GONE
+                    findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.VISIBLE
+                    true
+                }
+                R.id.nav_account -> { showTikTok(); true }
+                R.id.nav_help -> {
+                    Toast.makeText(this, "1. Conecta TikTok. 2. Abre tu perfil y Compartidos. 3. Inicia y supervisa la limpieza.", Toast.LENGTH_LONG).show()
+                    true
+                }
+                else -> false
             }
         }
-
-        btnReload.setOnClickListener {
-            stopCleaning()
-            webView.reload()
-        }
-
-        webView.loadUrl("https://www.tiktok.com/login")
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
-        val settings = webView.settings
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.databaseEnabled = true
-        settings.loadWithOverviewMode = true
-        settings.useWideViewPort = true
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-
-        settings.userAgentString =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
-
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    return true
+                val url = request.url
+                return url.scheme != "https" && url.scheme != "http"
+            }
+            override fun onPageFinished(view: WebView?, url: String?) {
+                val isTikTok = url?.contains("tiktok.com") == true
+                if (isTikTok) {
+                    loggedIn = true
+                    txtConnection.text = "● TikTok abierto"
+                    txtConnection.setTextColor(Color.rgb(30, 135, 91))
+                    btnAction.isEnabled = true
+                    txtStatus.text = "Página abierta. Entra a tu perfil y selecciona Compartidos."
                 }
-                return false
             }
         }
     }
 
-    private fun startCleaning() {
-        isCleaning = true
-        btnAction.text = "DETENER"
-        txtStatus.text = "Cargando motor de limpieza..."
+    private fun showTikTok() {
+        findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.GONE
+        webView.visibility = android.view.View.VISIBLE
+        if (webView.url.isNullOrBlank()) webView.loadUrl("https://www.tiktok.com/login")
+    }
 
+    private fun startCleaning() {
+        if (!loggedIn || webView.visibility != android.view.View.VISIBLE) {
+            Toast.makeText(this, "Abre TikTok e inicia sesión primero.", Toast.LENGTH_LONG).show()
+            showTikTok()
+            return
+        }
+        isCleaning = true
+        btnAction.text = "Detener"
+        txtRunState.text = "EN CURSO"
+        txtStatus.text = "Cargando el motor de limpieza…"
+        txtProgressHint.text = "El progreso se actualizará al retirar compartidos."
         Thread {
             try {
-                val script = URL(SCRIPT_URL).readText()
+                val connection = java.net.URL(scriptUrl).openConnection()
+                connection.connectTimeout = 10000
+                connection.readTimeout = 15000
+                val script = connection.getInputStream().bufferedReader().use { it.readText() }
                 runOnUiThread {
-                    txtStatus.text = "Limpiando compartidos..."
-                    webView.evaluateJavascript(script, null)
+                    if (isCleaning) webView.evaluateJavascript(script, null)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     isCleaning = false
-                    btnAction.text = "INICIAR LIMPIEZA"
-                    txtStatus.text = "Error al cargar cleaner.js"
-                    Toast.makeText(
-                        this,
-                        "Revisa tu conexión o la URL de cleaner.js",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    btnAction.text = "Iniciar limpieza"
+                    txtRunState.text = "ERROR"
+                    txtStatus.text = "No se pudo descargar cleaner.js."
+                    Toast.makeText(this, "Comprueba tu conexión y el repositorio del motor.", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -113,40 +154,49 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopCleaning() {
         isCleaning = false
-        btnAction.text = "INICIAR LIMPIEZA"
-        txtStatus.text = "Detenido por el usuario"
+        btnAction.text = "Iniciar limpieza"
+        txtRunState.text = "PAUSADO"
+        txtStatus.text = "Limpieza detenida por ti."
         webView.evaluateJavascript("if(window.stopCleaner) window.stopCleaner();", null)
     }
 
+    private fun updateProgress(count: Int) {
+        removed = count.coerceAtLeast(0)
+        txtCounter.text = removed.toString()
+        // El motor no conoce el total de compartidos, así que no se inventa un porcentaje.
+        txtPercent.text = "—"
+        progress.isIndeterminate = true
+        txtProgressHint.text = "$removed retirados · total por determinar"
+    }
+
     override fun onBackPressed() {
-        if (webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            super.onBackPressed()
-        }
+        if (webView.visibility == android.view.View.VISIBLE) {
+            webView.visibility = android.view.View.GONE
+            findViewById<android.view.View>(R.id.dashboardScroll).visibility = android.view.View.VISIBLE
+        } else super.onBackPressed()
     }
 
     inner class AndroidBridge {
-        @JavascriptInterface
-        fun onProgress(count: Int) {
+        @JavascriptInterface fun onProgress(count: Int) {
             runOnUiThread {
-                txtCounter.text = "$count eliminados"
+                updateProgress(count)
+                sandPreview.playDissolve()
+                txtPreview.text = "¡Compartido retirado! Mira cómo se deshace en partículas."
             }
         }
-
-        @JavascriptInterface
-        fun onStatus(message: String) {
-            runOnUiThread {
-                txtStatus.text = message
-            }
+        @JavascriptInterface fun onStatus(message: String) {
+            runOnUiThread { txtStatus.text = message }
         }
-
-        @JavascriptInterface
-        fun onFinished(total: Int) {
+        @JavascriptInterface fun onFinished(total: Int) {
             runOnUiThread {
                 isCleaning = false
-                btnAction.text = "INICIAR LIMPIEZA"
-                txtStatus.text = "Finalizado ($total eliminados)"
+                btnAction.text = "Iniciar limpieza"
+                txtRunState.text = "FINALIZADO"
+                txtStatus.text = "Proceso terminado. $total compartidos retirados."
+                txtPercent.text = "✓"
+                progress.isIndeterminate = false
+                progress.progress = 100
+                txtProgressHint.text = "Sesión de limpieza finalizada."
             }
         }
     }
