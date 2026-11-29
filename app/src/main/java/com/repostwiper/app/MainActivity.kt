@@ -345,8 +345,8 @@ class MainActivity : AppCompatActivity() {
         if (loggedIn) {
             btnLogin.text = "Ver TikTok"
             btnAction.isEnabled = true
-            val countSuffix = if (currentDetected > 0) " · $currentDetected $label" else ""
-            txtConnection.text = "● Conectado$countSuffix"
+            val countSuffix = if (currentDetected > 0) " ($currentDetected)" else ""
+            txtConnection.text = "● Activo$countSuffix"
             txtConnection.setTextColor(Color.rgb(30, 135, 91))
         } else {
             btnLogin.text = "Conectar TikTok"
@@ -433,6 +433,7 @@ class MainActivity : AppCompatActivity() {
 
         isCleaning = true
         sessionRemoved = 0
+        txtCounter.text = "0"
         btnAction.text = "Detener"
         txtRunState.text = if (target == TARGET_FAVORITES) "GUARDADOS" else "COMPARTIDOS"
         txtStatus.text = "Preparando limpieza de ${targetLabelPlural(target)}..."
@@ -673,7 +674,10 @@ class MainActivity : AppCompatActivity() {
                 btnAction.text = "Iniciar limpieza"
                 btnReload.text = "Detectar videos"
                 txtRunState.text = "FINALIZADO"
-                txtStatus.text = "Proceso terminado. $total ${targetLabelPlural()} retirados."
+                val actualStatus = txtStatus.text?.toString() ?: ""
+                if (total > 0 || (!actualStatus.startsWith("Detenido") && !actualStatus.startsWith("No veo"))) {
+                    txtStatus.text = "Proceso terminado. $total ${targetLabelPlural()} retirados."
+                }
                 txtPercent.text = "✓"
                 progress.isIndeterminate = false
                 progress.progress = 100

@@ -81,9 +81,7 @@
         if (esColorAmarillo(stEl.backgroundColor) || esColorAmarillo(stEl.color) || esColorAmarillo(stEl.fill)) {
             return true;
         }
-        if (HEX_AMARILLO_RE.test(el.outerHTML || "")) {
-            return true;
-        }
+        if (HEX_AMARILLO_RE.test(el.outerHTML || "")) return true;
         const nodos = el.querySelectorAll("svg, circle, rect, path, polygon, g, stop, span, div");
         for (const n of nodos) {
             const fillAttr = n.getAttribute ? (n.getAttribute("fill") || "") : "";
@@ -103,13 +101,10 @@
     const obtenerFirmaSvg = (el) => {
         if (!el) return "";
         const svgs = el.tagName.toLowerCase() === "svg" ? [el] : Array.from(el.querySelectorAll("svg"));
-        if (svgs.length > 0) {
-            return svgs.map((s) => s.innerHTML.replace(/\s+/g, "")).join("|");
-        }
+        if (svgs.length > 0) return svgs.map((s) => s.innerHTML.replace(/\s+/g, "")).join("|");
         return (el.innerHTML || "").replace(/\s+/g, "");
     };
 
-    // Sube desde un <svg> hasta su botón/círculo clicable real (sin pasarse a la fila entera)
     const obtenerObjetivoClicable = (nodo) => {
         let actual = nodo;
         let mejor = nodo;
@@ -122,9 +117,7 @@
                 mejor = p;
                 break;
             }
-            if (r.width >= 20 && r.height >= 20) {
-                mejor = p;
-            }
+            if (r.width >= 20 && r.height >= 20) mejor = p;
             actual = p;
         }
         return mejor;
@@ -195,10 +188,7 @@
 
     const tieneInsigniaCompartido = () => {
         return !!buscarElementoTextoSeguro("span, p, div", [
-            "lo compartiste",
-            "you reposted",
-            "reposted by you",
-            "compartido por ti"
+            "lo compartiste", "you reposted", "reposted by you", "compartido por ti"
         ], 40);
     };
 
@@ -285,9 +275,30 @@
         });
     };
 
+    // ========== CIERRE VERIFICADO DEL MODAL DE VIDEO ==========
+    const buscarBotonCerrarModal = () => {
+        const porSel = document.querySelector(
+            '[data-e2e="browse-close"], button[aria-label="Close" i], button[aria-label="Cerrar" i], button[aria-label*="close" i], button[aria-label*="cerrar" i]'
+        );
+        if (porSel && esVisible(porSel)) return porSel;
+
+        // Botón circular X en la esquina superior izquierda del visor de TikTok escritorio
+        const candidatos = Array.from(document.querySelectorAll('button, div[role="button"], span[role="button"]'));
+        for (const el of candidatos) {
+            if (!esVisible(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.top >= 0 && r.top <= 120 && r.left >= 0 && r.left <= 120 && r.width >= 22 && r.width <= 64 && r.height >= 22 && r.height <= 64) {
+                if (el.querySelector("svg") && !normalizar(el.innerText)) {
+                    return el;
+                }
+            }
+        }
+        return null;
+    };
+
     const estaModalAbierto = () => {
-        if (document.querySelector('[data-e2e="browse-close"]')) return true;
         if (obtenerAnclaCopiarEnlace()) return true;
+        if (document.querySelector('[data-e2e="browse-close"]')) return true;
         if (location.href.includes("/video/") || location.href.includes("/photo/")) return true;
         return false;
     };
@@ -303,15 +314,48 @@
         return estaModalAbierto();
     };
 
+    const dispararEscape = () => {
+        ["keydown", "keyup"].forEach((tipo) => {
+            const ev = new KeyboardEvent(tipo, { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true });
+            document.dispatchEvent(ev);
+            window.dispatchEvent(ev);
+        });
+    };
+
     const cerrarVideoSiAbierto = async () => {
-        const btnCerrar = document.querySelector('[data-e2e="browse-close"]');
-        if (btnCerrar && esVisible(btnCerrar)) {
+        if (!estaModalAbierto()) return true;
+
+        // 1. Clic directo al botón X
+        const btnCerrar = buscarBotonCerrarModal();
+        if (btnCerrar) {
             btnCerrar.click();
-            await esperar(1200, 1700);
-        } else if (location.href.includes("/video/") || location.href.includes("/photo/")) {
-            window.history.back();
-            await esperar(1600, 2200);
+            await esperar(1000, 1500);
         }
+
+        // 2. Si sigue abierto, tecla Escape
+        if (estaModalAbierto()) {
+            dispararEscape();
+            await esperar(900, 1300);
+        }
+
+        // 3. Si sigue abierto, MouseEvent completo al botón X
+        if (estaModalAbierto()) {
+            const btnCerrar2 = buscarBotonCerrarModal();
+            if (btnCerrar2) {
+                ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach((t) => {
+                    btnCerrar2.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+                });
+                await esperar(1000, 1400);
+            }
+        }
+
+        // 4. Último recurso: history.back solo si la URL cambió a /video/ o /photo/
+        if (estaModalAbierto() && (location.href.includes("/video/") || location.href.includes("/photo/"))) {
+            window.history.back();
+            await esperar(1800, 2400);
+        }
+
+        return !estaModalAbierto();
     };
 
     async function irAPestanaObjetivo() {
@@ -356,9 +400,7 @@
             try { ultimoPost.scrollIntoView({ behavior: "auto", block: "end" }); } catch (_) {}
             let cont = ultimoPost.parentElement;
             for (let i = 0; i < 8 && cont; i++) {
-                if (cont.scrollHeight > cont.clientHeight + 80) {
-                    cont.scrollTop = cont.scrollHeight;
-                }
+                if (cont.scrollHeight > cont.clientHeight + 80) cont.scrollTop = cont.scrollHeight;
                 cont = cont.parentElement;
             }
         }
@@ -406,20 +448,15 @@
                 if (u) acumulados.add(u);
             }
 
-            if (acumulados.size > antes) {
-                sinNuevos = 0;
-            } else {
-                sinNuevos++;
-            }
+            if (acumulados.size > antes) sinNuevos = 0;
+            else sinNuevos++;
         }
 
         sendDetected(acumulados.size);
         return acumulados.size;
     }
 
-    // ========== BUSCADOR DEFINITIVO DEL BOTÓN AMARILLO DE COMPARTIDO ==========
     function buscarBotonCompartidoAmarillo() {
-        // 1. Texto explícito de eliminar compartido
         const porTexto = buscarElementoTextoSeguro("button, span, div, p, a", [
             "eliminar publicación compartida",
             "eliminar publicacion compartida",
@@ -431,7 +468,6 @@
             return { el: obtenerObjetivoClicable(porTexto), tipo: "texto" };
         }
 
-        // 2. Atributo data-e2e o aria-label explícito de repost (incluye video-share-repost)
         const explicitos = Array.from(document.querySelectorAll(
             '[data-e2e*="repost"], [aria-label*="repost" i], [aria-label*="compartid" i]'
         )).filter((el) => {
@@ -447,7 +483,6 @@
             return { el: obtenerObjetivoClicable(explicitos[0]), tipo: "attr" };
         }
 
-        // 3. Escaneo visual de TODOS los <svg> visibles (sin depender de clases ni tag button/a)
         const anclaCopy = obtenerAnclaCopiarEnlace();
         const todosSvgs = Array.from(document.querySelectorAll("svg"));
         const candidatos = [];
@@ -465,7 +500,6 @@
             const r = clickEl.getBoundingClientRect();
             if (r.width < 18 || r.width > 60 || r.height < 18 || r.height > 60) continue;
 
-            // Descarta cualquier botón que tenga números (Like, Comentarios, Guardados)
             const txtPropio = normalizar(clickEl.innerText);
             if (/\d/.test(txtPropio)) continue;
             const btnPadre = clickEl.closest("button");
@@ -474,13 +508,10 @@
             if (esProhibidoRepost(clickEl)) continue;
             if (!tieneAmarillo(clickEl)) continue;
 
-            // Prioridad máxima si está justo en la banda encima de "Copiar enlace"
             let prioridad = 1;
             if (anclaCopy) {
                 const dy = anclaCopy.top - r.bottom;
-                if (dy >= -15 && dy <= 130) {
-                    prioridad = 10;
-                }
+                if (dy >= -15 && dy <= 130) prioridad = 10;
             }
             candidatos.push({ el: clickEl, prioridad, x: r.left });
         }
@@ -489,7 +520,6 @@
             candidatos.sort((a, b) => (b.prioridad - a.prioridad) || (b.x - a.x));
             return { el: candidatos[0].el, tipo: "svg-amarillo" };
         }
-
         return null;
     }
 
@@ -516,19 +546,16 @@
         const objetivo = buscarBotonCompartidoAmarillo();
         if (!objetivo) {
             const copyOk = obtenerAnclaCopiarEnlace() ? 1 : 0;
-            const totalSvgs = document.querySelectorAll("svg").length;
-            return { ok: false, debug: "sin botón (copy=" + copyOk + ", svgs=" + totalSvgs + ")" };
+            return { ok: false, debug: "sin botón (copy=" + copyOk + ")" };
         }
 
         const svgAntes = obtenerFirmaSvg(objetivo.el);
         const insigniaAntes = tieneInsigniaCompartido();
         const tag = objetivo.el.tagName;
 
-        // Primer clic único
         dispararClicUnico(objetivo.el);
         await esperar(1500, 2100);
 
-        // Revisar si abrió menú textual de confirmación
         const confirmacion = buscarElementoTextoSeguro("button, span, div, p", [
             "eliminar publicación compartida",
             "eliminar publicacion compartida",
@@ -546,33 +573,23 @@
             if (objetivo.tipo === "texto") return true;
             if (insigniaAntes && !tieneInsigniaCompartido()) return true;
             if (huboToastEliminacion()) return true;
-
-            // Re-consulta el botón en el DOM real (corrige nodos reemplazados por React)
             const actual = buscarBotonCompartidoAmarillo();
             if (!actual) return true;
-            const svgDespues = obtenerFirmaSvg(actual.el);
-            if (svgDespues !== svgAntes) return true;
-            return false;
+            return obtenerFirmaSvg(actual.el) !== svgAntes;
         };
 
-        if (verificarCambio()) {
-            return { ok: true };
-        }
+        if (verificarCambio()) return { ok: true };
 
-        // Respaldo único si el .click() simple no despertó el listener de React en un <span>/<div>/<svg>
         const rebuscado = buscarBotonCompartidoAmarillo();
         if (rebuscado) {
             dispararMouseEventRespaldo(rebuscado.el);
             await esperar(1500, 2000);
-            if (verificarCambio()) {
-                return { ok: true };
-            }
+            if (verificarCambio()) return { ok: true };
         }
 
         return { ok: false, debug: "clic sin cambio (" + objetivo.tipo + "/" + tag + ")" };
     }
 
-    // ========== BUSCADOR DEFINITIVO DEL BOTÓN DE GUARDADOS (FAVORITOS) ==========
     function buscarBotonGuardadoSeguro() {
         const explicitos = Array.from(document.querySelectorAll(
             '[data-e2e*="collect"], [data-e2e*="bookmark"], [data-e2e*="favorit"], ' +
@@ -590,7 +607,6 @@
             return explicitos[0].closest('button, [role="button"]') || explicitos[0];
         }
 
-        // Respaldo exacto: botón con número inmediatamente a la derecha de Comentarios
         const iconoComentarios = document.querySelector(
             '[data-e2e="browse-comment-icon"], [data-e2e="comment-icon"], button[aria-label*="coment" i], button[aria-label*="comment" i]'
         );
@@ -618,7 +634,6 @@
         const svgAntes = obtenerFirmaSvg(btn);
         const textoAntes = normalizar(btn.innerText);
 
-        // Si NO está amarillo ni marcado como activo, no lo tocamos (evita volver a guardar)
         if (!amarilloAntes && pressedAntes !== "true") {
             return { ok: false, debug: "ya no estaba guardado" };
         }
@@ -637,7 +652,6 @@
         if ((amarilloAntes && !amarilloDespues) || pressedAntes !== pressedDespues || svgDespues !== svgAntes || textoAntes !== textoDespues) {
             return { ok: true };
         }
-
         return { ok: false, debug: "guardado sin cambio" };
     }
 
@@ -671,6 +685,23 @@
                 break;
             }
 
+            // Asegura que no quedó el video anterior abierto ni nos sacó de la pestaña
+            if (estaModalAbierto()) {
+                await cerrarVideoSiAbierto();
+                await esperar(900, 1300);
+            }
+
+            if (!estaEnTabObjetivo()) {
+                const recuperado = await irAPestanaObjetivo();
+                if (!recuperado || !window.__rwRunning) {
+                    sendStatus("Detenido: TikTok cerró la pestaña " + nombreObjetivo() + ".");
+                    sendFinished(eliminados);
+                    break;
+                }
+                await escanearHastaElMasViejo();
+                if (!window.__rwRunning) break;
+            }
+
             let posts = obtenerPostsEnDOM().filter((a) => !procesados.has(normalizarPostUrl(a.href)));
             if (posts.length === 0) {
                 window.scrollBy(0, -800);
@@ -690,12 +721,11 @@
             postMasViejo.scrollIntoView({ behavior: "smooth", block: "center" });
             await esperar(600, 1000);
 
-            sendStatus("Abriendo " + (esFavoritos() ? "guardado" : "compartido") + " más viejo...");
+            sendStatus("Abriendo " + (esFavoritos() ? "guardado" : "compartido") + " #" + (eliminados + 1) + "...");
             postMasViejo.click();
 
             let abierto = await esperarModalAbierto(4000);
             if (!abierto && window.__rwRunning) {
-                // Reintento único sobre el contenedor padre del video si el enlace no abrió el modal
                 const contenedor = postMasViejo.closest('[data-e2e*="item"], div') || postMasViejo;
                 contenedor.click();
                 abierto = await esperarModalAbierto(3500);
@@ -723,8 +753,14 @@
                 sendStatus("Fallo " + fallosSeguidos + "/" + MAX_FALLOS_SEGUIDOS + ": " + (resultado.debug || "sin confirmar"));
             }
 
-            await cerrarVideoSiAbierto();
-            await esperar(1800, 3000);
+            const cerrado = await cerrarVideoSiAbierto();
+            await esperar(1600, 2600);
+
+            if (!cerrado) {
+                sendStatus("Detenido: no se pudo cerrar el video anterior para pasar al siguiente.");
+                sendFinished(eliminados);
+                break;
+            }
 
             if (fallosSeguidos >= MAX_FALLOS_SEGUIDOS) {
                 sendStatus("Detenido (" + (resultado.debug || "revisar") + "). Ningún botón indebido tocado.");
